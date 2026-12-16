@@ -15,6 +15,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Resource Include="app.ico" />
+    <Resource Include="Fonts\*.ttf" />
     <PackageReference Include="AvalonEdit" Version="6.3.0.90" />
   </ItemGroup>
 </Project>

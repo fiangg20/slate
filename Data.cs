@@ -23,7 +23,8 @@ public sealed class Settings
     public int TabSize { get; set; } = 4;
     public int Scale { get; set; } = 100;
     public int Delay { get; set; } = 1;
-    public string Font { get; set; } = "Consolas";
+    public string CodeFont { get; set; } = "JetBrains Mono";
+    public List<string> AutoRun { get; set; } = new();
     public string Current { get; set; } = "";
     public List<string> Tabs { get; set; } = new();
     public List<string> Favorites { get; set; } = new();

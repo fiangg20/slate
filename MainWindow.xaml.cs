@@ -14,6 +14,9 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using System.Xml;
+using ICSharpCode.AvalonEdit.CodeCompletion;
+using ICSharpCode.AvalonEdit.Document;
+using ICSharpCode.AvalonEdit.Editing;
 using ICSharpCode.AvalonEdit.Highlighting;
 using ICSharpCode.AvalonEdit.Highlighting.Xshd;
 using ICSharpCode.AvalonEdit.Search;
@@ -52,7 +55,10 @@ public partial class MainWindow : Window
     readonly SearchPanel finder;
     Settings s = new();
     string current = "";
-    string view = "Editor";
+    readonly List<(string Menu, string Name, string Keys, Action Act)> commands = new();
+    Window? options;
+    int section;
+    CompletionWindow? completion;
     string filter = "All";
     int attach;
 
@@ -68,14 +74,20 @@ public partial class MainWindow : Window
         Editor.TextArea.TextView.CurrentLineBackground = Hex("#1C1C1C");
         Editor.TextArea.TextView.CurrentLineBorder = new Pen(Brushes.Transparent, 0);
         Editor.TextChanged += (_, _) => Edited();
-        Search.TextChanged += (_, _) => DrawPage();
-        AttachBtn.Click += (_, _) => Attach();
-        timer.Tick += (_, _) => { timer.Stop(); attach = 2; Log("Attached to mock client"); DrawStatus(); };
-        WindowButtons.Children.Add(Btn("—", () => WindowState = WindowState.Minimized, "Flat"));
-        WindowButtons.Children.Add(Btn("□", () => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized, "Flat"));
-        WindowButtons.Children.Add(Btn("×", Close, "Flat"));
-        foreach (var (text, act) in new (string, Action)[] { ("Execute", Run), ("Save", () => Save(current)), ("Export", Export), ("Open", Import), ("Rename", () => Rename(current)), ("Duplicate", Duplicate), ("Find", () => finder.Open()), ("Replace", Replace), ("Clear", () => Editor.Document.Text = "") })
-            Actions.Children.Add(Btn(text, act, text == "Execute" ? "Light" : null));
+        Editor.TextArea.Caret.PositionChanged += (_, _) => DrawStatus();
+        Editor.TextArea.TextEntered += (_, e) => { if (completion == null && e.Text.Length == 1 && char.IsLetter(e.Text[0])) Complete(); };
+        Search.TextChanged += (_, _) => DrawHub();
+        Hub.MouseDoubleClick += (_, _) => { if (Hub.SelectedItem is string name) Open(Blank(Templates[name])); };
+        History.MouseDoubleClick += (_, _) => { if (History.SelectedIndex >= 0 && docs.ContainsKey(history[History.SelectedIndex].Name)) Open(history[History.SelectedIndex].Name); };
+        Problems.MouseDoubleClick += (_, _) => { if (Problems.SelectedItem is ListBoxItem { Tag: int line }) { Editor.ScrollToLine(line); Editor.TextArea.Caret.Line = line; Editor.Focus(); } };
+        timer.Tick += (_, _) => Attached();
+        Define();
+        Build();
+        DrawGame();
+        DrawHub();
+        WindowButtons.Children.Add(Glyph("M0,5 H10", () => WindowState = WindowState.Minimized));
+        WindowButtons.Children.Add(Glyph("M0,0 H10 V10 H0 Z", () => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized));
+        WindowButtons.Children.Add(Glyph("M0,0 L10,10 M10,0 L0,10", Close));
         StateChanged += (_, _) => Root.Margin = new Thickness(WindowState == WindowState.Maximized ? 7 : 0);
         PreviewKeyDown += Keys;
         PreviewDragOver += (_, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) { e.Effects = DragDropEffects.Copy; e.Handled = true; } };
@@ -91,7 +103,7 @@ public partial class MainWindow : Window
 
     Button Btn(string text, Action act, string? style = null)
     {
-        var button = new Button { Content = text, Margin = new Thickness(0, 0, 6, 0) };
+        var button = new Button { Content = text, Margin = new Thickness(0, 0, 4, 0) };
         if (style != null) button.Style = (Style)FindResource(style);
         button.Click += (_, _) => act();
         return button;
@@ -161,130 +173,218 @@ public partial class MainWindow : Window
     {
         Editor.ShowLineNumbers = s.Lines;
         Editor.WordWrap = s.Wrap;
-        Editor.FontFamily = new FontFamily(s.Font);
+        Editor.FontFamily = s.CodeFont == "JetBrains Mono" ? Mono : new FontFamily(s.CodeFont);
         Editor.FontSize = s.FontSize;
         Editor.Options.HighlightCurrentLine = s.Highlight;
         Editor.Options.ShowSpaces = s.Spaces;
         Editor.Options.IndentationSize = s.TabSize;
         Topmost = s.Top;
         Root.LayoutTransform = new ScaleTransform(s.Scale / 100.0, s.Scale / 100.0);
-        SideCol.Width = new GridLength(s.Sidebar ? 212 : 0);
+        SideCol.Width = new GridLength(s.Sidebar ? 250 : 0);
+        DockRow.Height = new GridLength(s.Output ? 170 : 0);
         var handle = new WindowInteropHelper(this).Handle;
         if (handle == IntPtr.Zero) return;
         UnregisterHotKey(handle, 1);
         if (s.Hotkey && !RegisterHotKey(handle, 1, 3, 0x53)) Log("Ctrl+Alt+S is used by another app", true);
     }
 
+    static readonly FontFamily Mono = new(new Uri("pack://application:,,,/"), "./Fonts/#JetBrains Mono");
+
+    static readonly Dictionary<string, string> Templates = new()
+    {
+        ["Print players"] = "for _, player in game:GetService(\"Players\"):GetPlayers() do\n    print(player.Name)\nend",
+        ["Part spinner"] = "local part = workspace:WaitForChild(\"Spinner\")\n\nwhile true do\n    part.CFrame *= CFrame.Angles(0, 0.05, 0)\n    task.wait()\nend",
+        ["Tween door"] = "local TweenService = game:GetService(\"TweenService\")\nlocal door = workspace.Door\n\nTweenService:Create(door, TweenInfo.new(1), { Position = door.Position + Vector3.new(0, 8, 0) }):Play()",
+        ["Notification"] = "game:GetService(\"StarterGui\"):SetCore(\"SendNotification\", { Title = \"Slate\", Text = \"Hello\" })",
+        ["Day cycle"] = "local Lighting = game:GetService(\"Lighting\")\n\nwhile true do\n    Lighting.ClockTime += 0.01\n    task.wait()\nend",
+        ["Leaderboard"] = "game:GetService(\"Players\").PlayerAdded:Connect(function(player)\n    local stats = Instance.new(\"Folder\", player)\n    stats.Name = \"leaderstats\"\n    Instance.new(\"IntValue\", stats).Name = \"Coins\"\nend)"
+    };
+
+    readonly List<CheckBox> clients = new();
+
+    void Define()
+    {
+        void C(string menu, string name, string keys, Action act) => commands.Add((menu, name, keys, act));
+        C("File", "New", "Ctrl+N", NewScript);
+        C("File", "Open", "Ctrl+O", Import);
+        C("File", "Save", "Ctrl+S", () => Save(current));
+        C("File", "Save all", "Ctrl+Shift+S", () => { foreach (var name in tabs) Save(name); });
+        C("File", "Export", "", Export);
+        C("File", "Close tab", "Ctrl+W", () => CloseTab(current));
+        C("File", "Exit", "", Close);
+        C("Edit", "Find", "Ctrl+F", () => finder.Open());
+        C("Edit", "Replace", "Ctrl+H", Replace);
+        C("Edit", "Toggle comment", "Ctrl+OemQuestion", Comment);
+        C("Edit", "Go to line", "Ctrl+G", GoTo);
+        C("Edit", "Autocomplete", "Ctrl+Space", Complete);
+        C("Edit", "Duplicate script", "Ctrl+D", Duplicate);
+        C("Edit", "Rename script", "F2", () => Rename(current));
+        C("View", "Command palette", "Ctrl+Shift+P", Palette);
+        C("View", "Side panel", "Ctrl+B", () => { s.Sidebar = !s.Sidebar; Changed(); });
+        C("View", "Bottom panel", "Ctrl+J", () => { s.Output = !s.Output; Changed(); });
+        C("View", "Settings", "Ctrl+OemComma", ShowSettings);
+        C("Run", "Attach or detach", "F4", Attach);
+        C("Run", "Execute", "Ctrl+Enter", Run);
+        C("Run", "Execute selection", "Ctrl+Shift+Enter", () => Execute(Editor.SelectedText));
+        C("Run", "Clear editor", "", () => Editor.Document.Text = "");
+        C("Run", "Clear output", "Ctrl+L", () => { logs.Clear(); DrawLog(); });
+    }
+
+    void Build()
+    {
+        foreach (var group in commands.GroupBy(c => c.Menu))
+        {
+            var menu = new MenuItem { Header = group.Key };
+            foreach (var command in group)
+            {
+                var item = new MenuItem { Header = command.Name, InputGestureText = command.Keys.Replace("OemQuestion", "/").Replace("OemComma", ",") };
+                item.Click += (_, _) => command.Act();
+                menu.Items.Add(item);
+            }
+            Bar.Items.Add(menu);
+        }
+        Tool("Attach", "M2,6 H10 M7,3 L10,6 L7,9", Attach);
+        Tool("Execute", "M2,1 L10,6 L2,11 Z", Run, "Light");
+        Tool("Open", "M1,2 H5 L6,4 H11 V10 H1 Z", Import);
+        Tool("Save", "M1,1 H9 L11,3 V11 H1 Z M3,11 V7 H9 V11", () => Save(current));
+        Tool("Clear", "M2,3 H10 M3,3 L4,11 H8 L9,3 M4,1 H8", () => Editor.Document.Text = "");
+        Tool("Settings", "M1,3 H11 M1,9 H11 M4,1 V5 M8,7 V11", ShowSettings);
+    }
+
+    static System.Windows.Shapes.Path Icon12(string data, string color) => new() { Data = Geometry.Parse(data), Stroke = Hex(color), StrokeThickness = 1.2, VerticalAlignment = VerticalAlignment.Center };
+
+    void Tool(string name, string data, Action act, string style = "Flat")
+    {
+        var panel = new StackPanel { Orientation = Orientation.Horizontal };
+        panel.Children.Add(Icon12(data, style == "Light" ? "#0B0B0B" : "#C8C8C8"));
+        panel.Children.Add(new TextBlock { Text = name, Margin = new Thickness(6, 0, 0, 0) });
+        var button = Btn("", act, style);
+        button.Content = panel;
+        Actions.Children.Add(button);
+    }
+
+    Button Glyph(string data, Action act)
+    {
+        var button = Btn("", act, "Flat");
+        button.Content = Icon12(data, "#C8C8C8");
+        button.Width = 42;
+        button.Height = 30;
+        button.Margin = new Thickness(0);
+        return button;
+    }
+
     void Refresh()
     {
-        Nav.Children.Clear();
-        foreach (var name in new[] { "Editor", "Script hub", "Console", "History", "Settings" })
-        {
-            var item = Btn(name, () => { view = name; Refresh(); }, view == name ? null : "Flat");
-            item.HorizontalContentAlignment = HorizontalAlignment.Left;
-            Nav.Children.Add(item);
-        }
-        Scripts.Children.Clear();
-        foreach (var name in Sorted())
-        {
-            var item = Btn(name, () => Open(name), name == current ? null : "Flat");
-            item.HorizontalContentAlignment = HorizontalAlignment.Left;
-            Scripts.Children.Add(item);
-        }
-        var editing = view == "Editor";
-        var console = view == "Console";
-        Editor.Visibility = Actions.Visibility = editing ? Visibility.Visible : Visibility.Collapsed;
-        Page.Visibility = editing || console ? Visibility.Collapsed : Visibility.Visible;
-        Search.Visibility = view == "Script hub" ? Visibility.Visible : Visibility.Collapsed;
-        var output = console || (editing && s.Output);
-        OutputBox.Visibility = output ? Visibility.Visible : Visibility.Collapsed;
-        BodyRow.Height = console ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
-        OutRow.Height = console ? new GridLength(1, GridUnitType.Star) : new GridLength(output ? 160 : 0);
+        DrawTree();
         DrawTabs();
-        DrawPage();
         DrawLog();
+        DrawClients();
+        DrawProblems();
         DrawStatus();
     }
 
-    IEnumerable<string> Sorted() => docs.Keys.OrderByDescending(s.Favorites.Contains).ThenBy(n => n);
+    IEnumerable<string> Sorted() => docs.Keys.OrderBy(n => n);
 
     void DrawTabs()
     {
         Tabs.Children.Clear();
         foreach (var name in tabs)
         {
-            Tabs.Children.Add(Btn(name + (docs[name].Dirty ? " •" : ""), () => Open(name), name == current ? null : "Flat"));
-            Tabs.Children.Add(Btn("×", () => CloseTab(name), "Flat"));
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Background = Hex(name == current ? "#141414" : "#0E0E0E") };
+            var open = Btn(name + (docs[name].Dirty ? " •" : ""), () => Open(name), "Flat");
+            if (name == current) open.Foreground = Brushes.White;
+            row.Children.Add(open);
+            var close = Btn("", () => CloseTab(name), "Flat");
+            close.Content = Icon12("M0,0 L7,7 M7,0 L0,7", "#8A8A8A");
+            row.Children.Add(close);
+            Tabs.Children.Add(row);
         }
         Tabs.Children.Add(Btn("+", NewScript, "Flat"));
     }
 
-    void Row(string title, string detail, params Button[] buttons)
+    void DrawTree()
     {
-        var row = new DockPanel { Margin = new Thickness(0, 7, 0, 7) };
-        var side = new StackPanel { Orientation = Orientation.Horizontal };
-        foreach (var button in buttons) side.Children.Add(button);
-        DockPanel.SetDock(side, Dock.Right);
-        row.Children.Add(side);
-        var text = new StackPanel();
-        text.Children.Add(new TextBlock { Text = title });
-        if (detail != "") text.Children.Add(new TextBlock { Text = detail, Foreground = Hex("#9A9A9A"), FontSize = 11 });
-        row.Children.Add(text);
-        Items.Children.Add(row);
+        Tree.Items.Clear();
+        var groups = new (string Title, Func<string, bool> Match)[] { ("Favorites", s.Favorites.Contains), ("Auto execute", s.AutoRun.Contains), ("Workspace", _ => true) };
+        foreach (var (title, match) in groups)
+        {
+            var group = new TreeViewItem { Header = title, IsExpanded = true };
+            foreach (var name in Sorted().Where(match))
+            {
+                var item = new TreeViewItem { Header = name, ContextMenu = new ContextMenu() };
+                item.MouseDoubleClick += (_, _) => Open(name);
+                void M(string header, Action act)
+                {
+                    var entry = new MenuItem { Header = header };
+                    entry.Click += (_, _) => act();
+                    item.ContextMenu.Items.Add(entry);
+                }
+                M("Open", () => Open(name));
+                M("Rename", () => Rename(name));
+                M("Delete", () => Delete(name));
+                M(s.Favorites.Contains(name) ? "Remove favorite" : "Add favorite", () => Flip(s.Favorites, name));
+                M(s.AutoRun.Contains(name) ? "Stop auto execute" : "Auto execute on attach", () => Flip(s.AutoRun, name));
+                group.Items.Add(item);
+            }
+            Tree.Items.Add(group);
+        }
     }
 
-    void Toggle(string title, bool value, Action<bool> set) =>
-        Row(title, "", Btn(value ? "On" : "Off", () => { set(!value); Changed(); }, value ? "Light" : null));
-
-    void Cycle<T>(string title, T value, T[] options, Action<T> set) =>
-        Row(title, "", Btn($"{value}", () => { set(options[(Array.IndexOf(options, value) + 1) % options.Length]); Changed(); }));
-
-    void Changed()
+    void Flip(List<string> list, string name)
     {
-        Apply();
-        Refresh();
+        if (!list.Remove(name)) list.Add(name);
         Persist();
+        DrawTree();
     }
 
-    void DrawPage()
+    void DrawHub()
     {
-        Items.Children.Clear();
-        if (view == "Script hub")
+        Hub.Items.Clear();
+        foreach (var name in Templates.Keys.Where(n => n.Contains(Search.Text, StringComparison.OrdinalIgnoreCase))) Hub.Items.Add(name);
+    }
+
+    void DrawGame()
+    {
+        var services = new Dictionary<string, string[]> { ["Workspace"] = new[] { "Camera", "Terrain", "SpawnLocation", "Baseplate" }, ["Players"] = new[] { "LocalPlayer" }, ["Lighting"] = new[] { "Sky", "Atmosphere" }, ["ReplicatedStorage"] = new[] { "Remotes", "Modules" }, ["StarterGui"] = new[] { "HudGui" } };
+        foreach (var (service, children) in services)
         {
-            foreach (var name in Sorted().Where(n => n.Contains(Search.Text, StringComparison.OrdinalIgnoreCase)))
-                Row(name, $"{docs[name].Code.LineCount} lines", Btn("Open", () => Open(name), "Light"), Btn(s.Favorites.Contains(name) ? "★" : "☆", () => Star(name)), Btn("Rename", () => Rename(name)), Btn("Delete", () => Delete(name)));
-        }
-        else if (view == "History")
-        {
-            if (history.Count == 0) Row("Nothing executed yet", "");
-            foreach (var (time, name) in history)
-                Row(name, time.ToString("HH:mm:ss"), Btn("Open", () => { if (docs.ContainsKey(name)) Open(name); }));
-        }
-        else if (view == "Settings")
-        {
-            Toggle("Line numbers", s.Lines, v => s.Lines = v);
-            Toggle("Word wrap", s.Wrap, v => s.Wrap = v);
-            Toggle("Highlight current line", s.Highlight, v => s.Highlight = v);
-            Toggle("Show spaces", s.Spaces, v => s.Spaces = v);
-            Cycle("Editor font", s.Font, new[] { "Consolas", "Cascadia Code", "Courier New", "Lucida Console" }, v => s.Font = v);
-            Cycle("Font size", s.FontSize, new[] { 11, 12, 13, 14, 16, 18, 20 }, v => s.FontSize = v);
-            Cycle("Tab size", s.TabSize, new[] { 2, 4, 8 }, v => s.TabSize = v);
-            Cycle("Interface scale (%)", s.Scale, new[] { 90, 100, 115, 130 }, v => s.Scale = v);
-            Toggle("Sidebar (Ctrl+B)", s.Sidebar, v => s.Sidebar = v);
-            Toggle("Output panel", s.Output, v => s.Output = v);
-            Toggle("Timestamps in output", s.Stamps, v => s.Stamps = v);
-            Toggle("Clear output on execute", s.ClearOnRun, v => s.ClearOnRun = v);
-            Toggle("Auto save", s.AutoSave, v => s.AutoSave = v);
-            Toggle("Restore tabs and drafts", s.Restore, v => s.Restore = v);
-            Toggle("Confirm before discarding", s.Confirm, v => s.Confirm = v);
-            Toggle("Auto attach on start", s.AutoAttach, v => s.AutoAttach = v);
-            Cycle("Attach delay (seconds)", s.Delay, new[] { 1, 2, 3, 5 }, v => s.Delay = v);
-            Toggle("Always on top", s.Top, v => s.Top = v);
-            Toggle("Show or hide with Ctrl+Alt+S", s.Hotkey, v => s.Hotkey = v);
-            Row("Scripts folder", folder, Btn("Open", () => Process.Start(new ProcessStartInfo(folder) { UseShellExecute = true })));
-            Row("Reset settings", "", Btn("Reset", () => { if (Ask("Reset all settings?")) { s = new Settings { Favorites = s.Favorites }; Changed(); } }));
+            var group = new TreeViewItem { Header = service };
+            foreach (var child in children)
+            {
+                var item = new TreeViewItem { Header = child };
+                item.MouseDoubleClick += (_, _) => Editor.Document.Insert(Editor.CaretOffset, $"game:GetService(\"{service}\").{child}");
+                group.Items.Add(item);
+            }
+            Game.Items.Add(group);
         }
     }
+
+    void DrawClients()
+    {
+        Clients.Children.Clear();
+        if (attach != 2) { clients.Clear(); Clients.Children.Add(new TextBlock { Text = "Attach to list mock clients." }); return; }
+        if (clients.Count == 0)
+            foreach (var name in new[] { "Client 1 (simulated)", "Client 2 (simulated)" })
+                clients.Add(new CheckBox { Content = name, IsChecked = true, Foreground = Brushes.White, Margin = new Thickness(0, 0, 0, 8) });
+        foreach (var box in clients) Clients.Children.Add(box);
+    }
+
+    void DrawProblems()
+    {
+        Problems.Items.Clear();
+        var number = 0;
+        var depth = 0;
+        foreach (var raw in Editor.Text.Split('\n'))
+        {
+            number++;
+            if (Regex.Matches(raw, "(?<!\\\\)\"").Count % 2 == 1) Problem(number, "Unclosed string");
+            var clean = Regex.Replace(raw, "\"[^\"]*\"|'[^']*'|--.*", "");
+            depth += clean.Count(c => c is '(' or '{' or '[') - clean.Count(c => c is ')' or '}' or ']');
+        }
+        if (depth != 0) Problem(number, "Unbalanced brackets");
+    }
+
+    void Problem(int line, string text) => Problems.Items.Add(new ListBoxItem { Content = $"Line {line}: {text}", Tag = line, Foreground = Hex("#FF9A9A") });
 
     void DrawLog()
     {
@@ -293,10 +393,9 @@ public partial class MainWindow : Window
             Filters.Children.Add(Btn(name, () => { filter = name; DrawLog(); }, filter == name ? null : "Flat"));
         Filters.Children.Add(Btn("Copy", () => { try { Clipboard.SetText(LogText()); } catch (Exception) { Log("Clipboard is busy", true); } }, "Flat"));
         Filters.Children.Add(Btn("Save log", () => SaveText("output.txt", LogText()), "Flat"));
-        Filters.Children.Add(Btn("Clear output", () => { logs.Clear(); DrawLog(); }, "Flat"));
         LogPanel.Children.Clear();
         foreach (var log in logs.Where(l => filter == "All" || (filter == "Errors") == l.Error))
-            LogPanel.Children.Add(new TextBlock { Text = Line(log.Time, log.Text), FontFamily = new FontFamily("Consolas"), Foreground = Hex(log.Error ? "#FF9A9A" : "#C8C8C8"), TextWrapping = TextWrapping.Wrap });
+            LogPanel.Children.Add(new TextBlock { Text = Line(log.Time, log.Text), FontFamily = Mono, Foreground = Hex(log.Error ? "#FF9A9A" : "#C8C8C8"), TextWrapping = TextWrapping.Wrap });
         LogScroll.ScrollToEnd();
     }
 
@@ -313,34 +412,197 @@ public partial class MainWindow : Window
 
     void DrawStatus()
     {
-        Status.Text = new[] { "Not attached", "Attaching…", "Attached" }[attach];
-        AttachBtn.Content = new[] { "Attach", "Cancel", "Detach" }[attach];
+        Status.Text = new[] { "Not attached", "Attaching…", "Attached (mock)" }[attach];
         Dot.Fill = Hex(new[] { "#666666", "#E8C48B", "#7FE0A0" }[attach]);
+        Caret.Text = $"Ln {Editor.TextArea.Caret.Line}, Col {Editor.TextArea.Caret.Column}     Spaces {s.TabSize}     UTF-8     Lua";
     }
 
     void Attach()
     {
         if (attach > 0) { timer.Stop(); attach = 0; Log("Detached"); }
         else { attach = 1; timer.Interval = TimeSpan.FromSeconds(s.Delay); timer.Start(); Log("Looking for Roblox (simulated)"); }
+        DrawClients();
         DrawStatus();
     }
 
-    void Run()
+    void Attached()
+    {
+        timer.Stop();
+        attach = 2;
+        Log("Attached to mock client");
+        DrawClients();
+        DrawStatus();
+        foreach (var name in s.AutoRun.Where(docs.ContainsKey)) Log($"Auto executed {name} (simulated)");
+    }
+
+    void Run() => Execute(Editor.Text);
+
+    void Execute(string code)
     {
         if (s.ClearOnRun) logs.Clear();
         if (attach != 2) { Log("Attach before executing", true); return; }
-        var code = Editor.Text;
         if (string.IsNullOrWhiteSpace(code)) { Log("Nothing to execute", true); return; }
+        var targets = clients.Count(b => b.IsChecked == true);
+        if (targets == 0) { Log("Select a client first", true); return; }
         history.Insert(0, (DateTime.Now, current));
-        Log($"Executed {current} (simulated)");
+        History.Items.Insert(0, $"{DateTime.Now:HH:mm:ss}   {current}");
+        Log($"Executed {current} on {targets} client(s) (simulated)");
         foreach (Match match in Regex.Matches(code, "print\\(\\s*\"([^\"]*)\"")) Log("> " + match.Groups[1].Value);
+    }
+
+    void Comment()
+    {
+        var line = Editor.Document.GetLineByOffset(Editor.CaretOffset);
+        if (Editor.Document.GetText(line).StartsWith("--")) Editor.Document.Remove(line.Offset, 2);
+        else Editor.Document.Insert(line.Offset, "--");
+    }
+
+    void GoTo()
+    {
+        if (!int.TryParse(Prompt("Go to line", ""), out var line)) return;
+        line = Math.Clamp(line, 1, Editor.Document.LineCount);
+        Editor.TextArea.Caret.Line = line;
+        Editor.ScrollToLine(line);
+    }
+
+    void Complete()
+    {
+        var start = Editor.CaretOffset;
+        while (start > 0 && char.IsLetter(Editor.Document.GetCharAt(start - 1))) start--;
+        var prefix = Editor.Document.GetText(start, Editor.CaretOffset - start);
+        var words = "game workspace script task wait spawn delay print warn error pairs ipairs local function return then end Instance Vector3 CFrame Color3 UDim2 TweenInfo TweenService Players Lighting ReplicatedStorage RunService GetService WaitForChild FindFirstChild Connect LocalPlayer"
+            .Split(' ').Where(w => w.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && w != prefix).OrderBy(w => w).ToList();
+        if (words.Count == 0) return;
+        completion = new CompletionWindow(Editor.TextArea) { StartOffset = start };
+        completion.CompletionList.ListBox.Background = Hex("#181818");
+        completion.CompletionList.ListBox.Foreground = Brushes.White;
+        foreach (var word in words) completion.CompletionList.CompletionData.Add(new Word(word));
+        completion.Closed += (_, _) => completion = null;
+        completion.Show();
+    }
+
+    Window Dialog(string title, object content, double width, double height) => new()
+    {
+        Title = title, Owner = this, Content = content, Width = width, Height = height, Background = Hex("#141414"), Foreground = Brushes.White,
+        FontFamily = FontFamily, FontSize = 12, WindowStartupLocation = WindowStartupLocation.CenterOwner
+    };
+
+    void Palette()
+    {
+        var input = new TextBox();
+        var list = new ListBox();
+        var panel = new DockPanel { Margin = new Thickness(8) };
+        DockPanel.SetDock(input, Dock.Top);
+        panel.Children.Add(input);
+        panel.Children.Add(list);
+        var window = Dialog("Command palette", panel, 420, 360);
+        void Fill()
+        {
+            list.ItemsSource = commands.Where(c => c.Name.Contains(input.Text, StringComparison.OrdinalIgnoreCase)).Select(c => c.Name).ToList();
+            list.SelectedIndex = 0;
+        }
+        Action? chosen = null;
+        void Pick()
+        {
+            chosen = commands.FirstOrDefault(c => c.Name == list.SelectedItem as string).Act;
+            window.Close();
+        }
+        input.TextChanged += (_, _) => Fill();
+        list.MouseDoubleClick += (_, _) => Pick();
+        window.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter) Pick();
+            else if (e.Key == Key.Escape) window.Close();
+            else if (e.Key == Key.Down) list.SelectedIndex = Math.Min(list.SelectedIndex + 1, list.Items.Count - 1);
+            else if (e.Key == Key.Up) list.SelectedIndex = Math.Max(list.SelectedIndex - 1, 0);
+            else return;
+            e.Handled = true;
+        };
+        window.Loaded += (_, _) => input.Focus();
+        Fill();
+        window.ShowDialog();
+        chosen?.Invoke();
+    }
+
+    void ShowSettings()
+    {
+        options = Dialog("Settings", new TabControl { TabStripPlacement = Dock.Left, Margin = new Thickness(8) }, 620, 420);
+        section = 0;
+        DrawSettings();
+        options.ShowDialog();
+        options = null;
+    }
+
+    StackPanel target = new();
+
+    void Section(TabControl pages, string title)
+    {
+        target = new StackPanel { Margin = new Thickness(16, 4, 8, 4) };
+        pages.Items.Add(new TabItem { Header = title, Content = new ScrollViewer { Content = target, VerticalScrollBarVisibility = ScrollBarVisibility.Auto } });
+    }
+
+    void Row(string title, string detail, params Button[] buttons)
+    {
+        var row = new DockPanel { Margin = new Thickness(0, 5, 0, 5) };
+        var side = new StackPanel { Orientation = Orientation.Horizontal };
+        foreach (var button in buttons) side.Children.Add(button);
+        DockPanel.SetDock(side, Dock.Right);
+        row.Children.Add(side);
+        row.Children.Add(new TextBlock { Text = title, ToolTip = detail == "" ? null : detail, VerticalAlignment = VerticalAlignment.Center });
+        target.Children.Add(row);
+    }
+
+    void Toggle(string title, bool value, Action<bool> set) =>
+        Row(title, "", Btn(value ? "On" : "Off", () => { set(!value); Changed(); }, value ? "Light" : null));
+
+    void Cycle<T>(string title, T value, T[] choices, Action<T> set) =>
+        Row(title, "", Btn($"{value}", () => { set(choices[(Array.IndexOf(choices, value) + 1) % choices.Length]); Changed(); }));
+
+    void Changed()
+    {
+        Apply();
+        Refresh();
+        DrawSettings();
+        Persist();
+    }
+
+    void DrawSettings()
+    {
+        if (options?.Content is not TabControl pages) return;
+        if (pages.Items.Count > 0) section = pages.SelectedIndex;
+        pages.Items.Clear();
+        Section(pages, "Editor");
+        Cycle("Code font", s.CodeFont, new[] { "JetBrains Mono", "Consolas", "Cascadia Code" }, v => s.CodeFont = v);
+        Cycle("Font size", s.FontSize, new[] { 11, 12, 13, 14, 16, 18, 20 }, v => s.FontSize = v);
+        Cycle("Tab size", s.TabSize, new[] { 2, 4, 8 }, v => s.TabSize = v);
+        Toggle("Line numbers", s.Lines, v => s.Lines = v);
+        Toggle("Word wrap", s.Wrap, v => s.Wrap = v);
+        Toggle("Highlight current line", s.Highlight, v => s.Highlight = v);
+        Toggle("Show spaces", s.Spaces, v => s.Spaces = v);
+        Section(pages, "Window");
+        Cycle("Interface scale (%)", s.Scale, new[] { 90, 100, 115, 130 }, v => s.Scale = v);
+        Toggle("Side panel", s.Sidebar, v => s.Sidebar = v);
+        Toggle("Bottom panel", s.Output, v => s.Output = v);
+        Toggle("Always on top", s.Top, v => s.Top = v);
+        Toggle("Show or hide with Ctrl+Alt+S", s.Hotkey, v => s.Hotkey = v);
+        Section(pages, "Execution");
+        Toggle("Auto attach on start", s.AutoAttach, v => s.AutoAttach = v);
+        Cycle("Attach delay (seconds)", s.Delay, new[] { 1, 2, 3, 5 }, v => s.Delay = v);
+        Toggle("Clear output on execute", s.ClearOnRun, v => s.ClearOnRun = v);
+        Toggle("Timestamps in output", s.Stamps, v => s.Stamps = v);
+        Section(pages, "Files");
+        Toggle("Auto save", s.AutoSave, v => s.AutoSave = v);
+        Toggle("Restore tabs and drafts", s.Restore, v => s.Restore = v);
+        Toggle("Confirm before discarding", s.Confirm, v => s.Confirm = v);
+        Row("Scripts folder", folder, Btn("Open", () => Process.Start(new ProcessStartInfo(folder) { UseShellExecute = true })));
+        Row("Reset settings", "", Btn("Reset", () => { if (Ask("Reset all settings?")) { s = new Settings { Favorites = s.Favorites, AutoRun = s.AutoRun }; Changed(); } }));
+        pages.SelectedIndex = section;
     }
 
     void Open(string name)
     {
         if (!tabs.Contains(name)) tabs.Add(name);
         current = name;
-        view = "Editor";
         Editor.Document = docs[name].Code;
         Refresh();
     }
@@ -350,6 +612,7 @@ public partial class MainWindow : Window
         if (!docs.TryGetValue(current, out var doc)) return;
         if (s.AutoSave && doc.Dirty && File.Exists(PathOf(current))) Save(current);
         DrawTabs();
+        DrawProblems();
     }
 
     string Unique(string name)
@@ -430,9 +693,8 @@ public partial class MainWindow : Window
         File.Delete(PathOf(name));
         docs.Remove(name);
         s.Favorites.Remove(name);
+        s.AutoRun.Remove(name);
         Drop(name);
-        view = "Script hub";
-        Refresh();
     }
 
     void Rename(string name)
@@ -448,14 +710,8 @@ public partial class MainWindow : Window
         var index = tabs.IndexOf(name);
         if (index >= 0) tabs[index] = next;
         if (s.Favorites.Remove(name)) s.Favorites.Add(next);
+        if (s.AutoRun.Remove(name)) s.AutoRun.Add(next);
         if (current == name) current = next;
-        Refresh();
-    }
-
-    void Star(string name)
-    {
-        if (!s.Favorites.Remove(name)) s.Favorites.Add(name);
-        Persist();
         Refresh();
     }
 
@@ -473,7 +729,7 @@ public partial class MainWindow : Window
     {
         var box = new TextBox { Text = value, Margin = new Thickness(0, 0, 0, 10) };
         var panel = new StackPanel { Margin = new Thickness(16) };
-        var window = new Window { Title = title, Owner = this, Content = panel, Width = 340, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize, WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = Hex("#151515") };
+        var window = new Window { FontFamily = FontFamily, Foreground = Brushes.White, Title = title, Owner = this, Content = panel, Width = 340, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize, WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = Hex("#151515") };
         var ok = Btn("OK", () => window.DialogResult = true, "Light");
         ok.IsDefault = true;
         panel.Children.Add(box);
@@ -484,20 +740,27 @@ public partial class MainWindow : Window
 
     void Keys(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.F2) { Rename(current); e.Handled = true; return; }
-        if (Keyboard.Modifiers != ModifierKeys.Control) return;
-        Action? act = e.Key switch
+        var converter = new KeyGestureConverter();
+        foreach (var command in commands)
         {
-            Key.Enter => Run,
-            Key.S => () => Save(current),
-            Key.N => NewScript,
-            Key.O => Import,
-            Key.W => () => CloseTab(current),
-            Key.B => () => { s.Sidebar = !s.Sidebar; Changed(); },
-            _ => null
-        };
-        if (act == null) return;
-        act();
-        e.Handled = true;
+            if (command.Keys == "") continue;
+            if (converter.ConvertFromString(command.Keys) is KeyGesture gesture && gesture.Matches(this, e))
+            {
+                command.Act();
+                e.Handled = true;
+                return;
+            }
+        }
     }
+}
+
+public sealed class Word : ICompletionData
+{
+    public Word(string text) => Text = text;
+    public ImageSource? Image => null;
+    public string Text { get; }
+    public object Content => Text;
+    public object Description => "Lua";
+    public double Priority => 0;
+    public void Complete(TextArea area, ISegment segment, EventArgs e) => area.Document.Replace(segment, Text);
 }
